@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read},
     path::Path,
 };
@@ -62,15 +62,36 @@ pub fn hash_file_with_size(
     path: impl AsRef<Path>,
     algorithm: Algorithm,
 ) -> Result<(String, u64), HashError> {
-    let path = path.as_ref();
+    hash_file_with_size_after_check(path.as_ref(), algorithm, || {})
+}
+
+fn hash_file_with_size_after_check(
+    path: &Path,
+    algorithm: Algorithm,
+    before_open: impl FnOnce(),
+) -> Result<(String, u64), HashError> {
     if !std::fs::metadata(path).map_err(HashError::Io)?.is_file() {
         return Err(HashError::UnsupportedType);
     }
-    let mut file = File::open(path).map_err(HashError::Io)?;
+    before_open();
+    let mut file = open_regular_file(path).map_err(HashError::Io)?;
     if !file.metadata().map_err(HashError::Io)?.is_file() {
         return Err(HashError::UnsupportedType);
     }
     hash_reader_with_size(&mut file, algorithm)
+}
+
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path can be replaced with a FIFO between the metadata check and open.
+        // Avoid blocking there, then reject the opened non-regular file below.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// Hash any reader with bounded memory. The caller is responsible for choosing
@@ -151,6 +172,13 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[cfg(unix)]
+    use std::{
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
     #[test]
     fn sha256_empty_known_vector() {
         assert_eq!(
@@ -174,5 +202,79 @@ mod tests {
             hash_reader(&mut Cursor::new(b""), Algorithm::Blake3).unwrap(),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_open_does_not_block_if_path_becomes_fifo_after_check() {
+        const CHILD_PATH: &str = "SEAL_HASH_FIFO_RACE_CHILD_PATH";
+        const TEST_NAME: &str =
+            "hash::tests::hash_open_does_not_block_if_path_becomes_fifo_after_check";
+
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = std::path::PathBuf::from(path);
+            std::fs::write(&path, b"initial regular file").unwrap();
+            assert!(std::fs::metadata(&path).unwrap().is_file());
+
+            let result = hash_file_with_size_after_check(&path, Algorithm::Sha256, || {
+                std::fs::remove_file(&path).unwrap();
+                let status = Command::new("mkfifo").arg(&path).status().unwrap();
+                assert!(status.success());
+            });
+            assert!(matches!(result, Err(HashError::UnsupportedType)));
+            return;
+        }
+
+        let path = std::env::temp_dir().join(format!("seal-hash-fifo-race-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_PATH, &path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                let output = child.wait_with_output().unwrap();
+                let _ = std::fs::remove_file(&path);
+                assert!(
+                    status.success(),
+                    "FIFO replacement child failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&path);
+                panic!("opening a path replaced with a FIFO blocked past the timeout");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_follows_symlink_to_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let target =
+            std::env::temp_dir().join(format!("seal-hash-symlink-target-{}", std::process::id()));
+        let link = std::env::temp_dir().join(format!("seal-hash-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&target, b"regular symlink target").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert_eq!(
+            hash_file_with_size(&link, Algorithm::Sha256).unwrap(),
+            hash_file_with_size(&target, Algorithm::Sha256).unwrap()
+        );
+
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(target).unwrap();
     }
 }
