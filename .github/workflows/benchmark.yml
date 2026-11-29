@@ -41,10 +41,13 @@ jobs:
         run: python -m pip install psutil
       - name: Measure operations
         shell: bash
+        env:
+          INPUT_SIZE_MIB: ${{ inputs.size_mib }}
+          INPUT_RUNS: ${{ inputs.runs }}
         run: |
           BIN=target/release/seal
           if [ "${{ runner.os }}" = "Windows" ]; then BIN=target/release/seal.exe; fi
-          python scripts/bench_operations.py --binary "$BIN" --large-mib "${{ inputs.size_mib }}" --runs "${{ inputs.runs }}"
+          python scripts/bench_operations.py --binary "$BIN" --large-mib "$INPUT_SIZE_MIB" --runs "$INPUT_RUNS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: operation-benchmark-${{ matrix.name }}
