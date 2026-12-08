@@ -1,5 +1,7 @@
 # Security policy
 
+This repository follows the [K18Labs organization security policy](https://github.com/k18labs/.github/blob/main/SECURITY.md). The project-specific notes below supplement that shared reporting and disclosure policy.
+
 ## Scope and current limits
 
 Seal is an offline file and directory integrity tool. It supports SHA-256 and optional BLAKE3 hashing, Ed25519 file and manifest signatures, explicitly selected trusted public keys, and encrypted private-key files.
